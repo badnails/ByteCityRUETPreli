@@ -7,6 +7,8 @@ from collections.abc import Iterator, Mapping, Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.ledger import AccountState, HoldRecord, init_accounts
+
 DEFAULT_GAP_TIMEOUT_MS = 1500
 
 ProcessedEntry = tuple[str, int, dict[str, Any]]  # (canonical_payload, status_code, response_body)
@@ -19,8 +21,16 @@ class Session:
     session_id: str
     config: dict[str, Any]
     gap_timeout_ms: int = DEFAULT_GAP_TIMEOUT_MS
-    accounts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    accounts: dict[str, AccountState] = field(default_factory=dict)
     account_ids: frozenset[str] = field(default_factory=frozenset)
+
+    # Ledger, active ruleset, and processed event history
+    holds: dict[int, HoldRecord] = field(default_factory=dict)
+    hold_counts_by_hour: dict[str, int] = field(default_factory=dict)
+    confirmed_fraud_payees: set[str] = field(default_factory=set)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    events_by_seq: dict[int, dict[str, Any]] = field(default_factory=dict)
+    active_rules: dict[str, Any] = field(default_factory=dict)
 
     # Sequencer & idempotency state
     next_seq: int = 1
@@ -41,15 +51,14 @@ class Session:
         """Create a new Session initialized from a validated SESSION_START payload."""
         config = payload["config"]
         gap_timeout_ms = config.get("gap_timeout_ms", DEFAULT_GAP_TIMEOUT_MS)
-        accounts: dict[str, dict[str, Any]] = {
-            acct["account_id"]: dict(acct) for acct in config["accounts"]
-        }
+        accounts = init_accounts(config["accounts"])
         return cls(
             session_id=payload["session_id"],
             config=config,
             gap_timeout_ms=gap_timeout_ms,
             accounts=accounts,
             account_ids=frozenset(accounts.keys()),
+            active_rules=config["rules"],
         )
 
 

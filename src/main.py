@@ -2,40 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src.sequencer import EventHandler, EventResponse, sequence_event
-from src.session_store import Session, SessionStore
+from src.pipeline import process_event
+from src.sequencer import EventHandler, sequence_event
+from src.session_store import SessionStore
 from src.validator import ValidationError, validate_request
 
 app = FastAPI(title="Night Watch Fraud Engine")
 
 session_store = SessionStore()
 
-
-def default_process_event(session: Session, event: dict[str, Any]) -> EventResponse:
-    """Placeholder event handler returning ACK until Milestones 3–6 are wired in."""
-    return (
-        200,
-        {
-            "decision": "ACK",
-            "reason_codes": ["NONE"],
-            "matched_rules": [],
-            "actions": [],
-        },
-    )
-
-
-_event_handler: EventHandler = default_process_event
+_event_handler: EventHandler = process_event
 
 
 def set_event_handler(handler: EventHandler | None) -> None:
-    """Override the active event handler (pass None to restore the default handler)."""
+    """Override the active event handler (pass None to restore the default pipeline handler)."""
     global _event_handler
-    _event_handler = default_process_event if handler is None else handler
+    _event_handler = process_event if handler is None else handler
 
 
 def reset_sessions() -> None:
