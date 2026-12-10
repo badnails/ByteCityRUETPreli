@@ -5,7 +5,8 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src.pipeline import process_event
+from src.compiler import clear_rule_cache
+from src.pipeline import process_event_async
 from src.sequencer import EventHandler, sequence_event
 from src.session_store import SessionStore
 from src.validator import ValidationError, validate_request
@@ -14,18 +15,19 @@ app = FastAPI(title="Night Watch Fraud Engine")
 
 session_store = SessionStore()
 
-_event_handler: EventHandler = process_event
+_event_handler: EventHandler = process_event_async
 
 
 def set_event_handler(handler: EventHandler | None) -> None:
     """Override the active event handler (pass None to restore the default pipeline handler)."""
     global _event_handler
-    _event_handler = process_event if handler is None else handler
+    _event_handler = process_event_async if handler is None else handler
 
 
 def reset_sessions() -> None:
-    """Clear in-memory session state and restore default handler (useful for test isolation)."""
+    """Clear in-memory session state, rule cache, and restore default handler (useful for test isolation)."""
     session_store.clear()
+    clear_rule_cache()
     set_event_handler(None)
 
 

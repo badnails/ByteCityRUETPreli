@@ -867,7 +867,19 @@ def test_all_15_valid_event_types_pass(client: TestClient) -> None:
         assert resp.status_code == 200, f"Event {evt['type']} failed: {resp.text}"
 
 
-def test_night_0_fixture_all_events_pass_validation(client: TestClient) -> None:
+def test_night_0_fixture_all_events_pass_validation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.pipeline as pipeline
+
+    async def noop_compiler(raw_rules: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": raw_rules.get("version", ""),
+            "default": raw_rules.get("default", {"decision": "APPROVE", "reason": "NONE"}),
+            "rules": [],
+        }
+
+    monkeypatch.setattr(pipeline, "compile_ruleset", noop_compiler)
     fixture = json.loads(FIXTURE_NIGHT_0.read_text(encoding="utf-8"))
     for delivery in fixture["deliveries"]:
         resp = client.post("/decide", json=delivery["event"])

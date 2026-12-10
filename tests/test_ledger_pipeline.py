@@ -773,7 +773,17 @@ def test_rules_update_changes_active_ruleset_default(client: TestClient) -> None
     assert resp["balance_after"] == 46000
 
 
-def test_night_0_seq6_balance_after_65000(client: TestClient) -> None:
+def test_night_0_seq6_balance_after_65000(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop_compiler(raw_rules: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": raw_rules.get("version", ""),
+            "default": raw_rules.get("default", {"decision": "APPROVE", "reason": "NONE"}),
+            "rules": [],
+        }
+
+    monkeypatch.setattr(pipeline, "compile_ruleset", noop_compiler)
     fixture = json.loads(FIXTURE_NIGHT_0.read_text(encoding="utf-8"))
     responses_by_seq: dict[int, dict[str, Any]] = {}
     for delivery in fixture["deliveries"]:

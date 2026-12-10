@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+import logging
 from typing import Any
 
+from src.compiler import CompilationError, compile_ruleset
 from src.ledger import (
     apply_analyst_verdict,
     apply_approved_money_out,
@@ -18,7 +20,12 @@ from src.sequencer import EventResponse
 from src.session_store import Session
 from src.validator import MONEY_IN_TYPES, MONEY_OUT_TYPES
 
+logger = logging.getLogger(__name__)
+
+ERR_COMPILATION_FAILED = "COMPILATION_FAILED"
+
 RuleEvaluator = Callable[[Session, dict[str, Any]], RuleEvalResult]
+RuleCompiler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def _record_event(session: Session, event: dict[str, Any]) -> None:
@@ -202,3 +209,85 @@ def process_event(
             "explanation": explanation,
         },
     )
+
+
+def _fallback_empty_ruleset(raw_rules: Any) -> dict[str, Any]:
+    """Build a zero-rule fallback ruleset preserving `version` and `default` (§1.8)."""
+    if isinstance(raw_rules, dict):
+        version = raw_rules.get("version", "")
+        default_cfg = raw_rules.get("default", {"decision": "APPROVE", "reason": "NONE"})
+    else:
+        version = ""
+        default_cfg = {"decision": "APPROVE", "reason": "NONE"}
+    return {
+        "version": version,
+        "default": default_cfg,
+        "rules": [],
+    }
+
+
+async def process_event_async(
+    session: Session,
+    event: dict[str, Any],
+    *,
+    rule_evaluator: RuleEvaluator | None = None,
+    rule_compiler: RuleCompiler | None = None,
+) -> EventResponse:
+    """Async event handler that compiles English rulesets on SESSION_START and RULES_UPDATE."""
+    event_type: str = event["type"]
+
+    if event_type == "SESSION_START":
+        raw_rules = event["config"]["rules"]
+        compiler = compile_ruleset if rule_compiler is None else rule_compiler
+        try:
+            compiled = await compiler(raw_rules)
+        except CompilationError as exc:
+            logger.warning(
+                "Rule compilation failed on SESSION_START (session=%s seq=%s): %s",
+                session.session_id,
+                event["seq"],
+                exc,
+            )
+            session.active_rules = _fallback_empty_ruleset(raw_rules)
+            return (422, {"error": ERR_COMPILATION_FAILED})
+
+        session.active_rules = compiled
+        _record_event(session, event)
+        return (
+            200,
+            {
+                "decision": "ACK",
+                "reason_codes": ["NONE"],
+                "matched_rules": [],
+                "actions": [],
+            },
+        )
+
+    if event_type == "RULES_UPDATE":
+        raw_rules = event["rules"]
+        compiler = compile_ruleset if rule_compiler is None else rule_compiler
+        try:
+            compiled = await compiler(raw_rules)
+        except CompilationError as exc:
+            logger.warning(
+                "Rule compilation failed on RULES_UPDATE (session=%s seq=%s): %s",
+                session.session_id,
+                event["seq"],
+                exc,
+            )
+            # §1.8: Keep the previous active ruleset untouched.
+            return (422, {"error": ERR_COMPILATION_FAILED})
+
+        session.active_rules = compiled
+        _record_event(session, event)
+        return (
+            200,
+            {
+                "decision": "ACK",
+                "reason_codes": ["NONE"],
+                "matched_rules": [],
+                "actions": [],
+            },
+        )
+
+    return process_event(session, event, rule_evaluator=rule_evaluator)
