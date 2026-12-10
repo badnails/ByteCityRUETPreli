@@ -10,7 +10,6 @@ import os
 import re
 import time
 import weakref
-from pathlib import Path
 from typing import Any
 
 from google import genai
@@ -22,8 +21,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_OPENAI_TIMEOUT_SECONDS = 4.5
-DEFAULT_TIMEOUT_SECONDS = 6.5
+DEFAULT_OPENAI_TIMEOUT_SECONDS = 5.0
+DEFAULT_TIMEOUT_SECONDS = 7.2
 MAX_RULES_PER_CHUNK = 4
 
 VALID_OPERATORS: frozenset[str] = frozenset(
@@ -53,7 +52,6 @@ VALID_REASONS: frozenset[str] = frozenset(
 )
 
 _MAX_AST_DEPTH = 20
-_SPEC_DIR = Path(__file__).resolve().parent.parent / "docs" / "spec"
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
 # Global in-memory rule cache shared across all sessions:
@@ -118,85 +116,103 @@ def get_configured_openai_model() -> str:
 
 
 def build_system_instruction() -> str:
-    """Load the full Rule Language (§1) and Keyword Table (§2) specs into the compiler system prompt."""
+    """Build the compact, lossless Night Watch Rule Language (§1) + Keyword Table (§2) system prompt."""
     global _SYSTEM_INSTRUCTION_CACHE
     if _SYSTEM_INSTRUCTION_CACHE is not None:
         return _SYSTEM_INSTRUCTION_CACHE
 
-    rule_language_md = (_SPEC_DIR / "03_rule_language.md").read_text(encoding="utf-8")
-    keyword_table_md = (_SPEC_DIR / "04_keyword_table.md").read_text(encoding="utf-8")
+    _SYSTEM_INSTRUCTION_CACHE = """Night Watch deterministic English-to-AST rule compiler (§1.1-§1.7, §2).
+Translate each English rule into its exact minified JSON AST rule object (wrap per user prompt):
+{"id":"<exact input id>","when":<cond>,"then":{"decision":"APPROVE"|"HOLD"|"DECLINE","reason":"ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE","freeze":true|false},"stop":true|false}
 
-    _SYSTEM_INSTRUCTION_CACHE = f"""You are the Night Watch deterministic English-to-AST rule compiler.
-Your ONLY job is to translate each input English fraud rule into its exact JSON AST representation according to the Night Watch Rule Language specification (§1.1–§1.7) and Keyword Table (§2) included verbatim below.
+CONDITION GRAMMAR (§1.3-§1.4):
+Leaf: {"fact":"<keyword>","op":"<op>","value":<val>}
+Combinators: {"all":[...]} (empty=true), {"any":[...]} (empty=false), {"not":<cond>}
+Operators (10): eq,neq (same JSON type; exact case-sensitive string); gt,gte,lt,lte (integer); in,not_in (JSON scalar array, even 1 item or []); contains_any (string array, NFC+lower substring); is_missing ("value":null).
 
-OUTPUT FORMAT:
-Return ONLY a compact, minified valid JSON array (no indentation, no extra whitespace) with one compiled rule object per input rule, in the exact same order and with the exact same `id`:
-[
-  {{
-    "id": "<exact input rule id>",
-    "when": <condition>,
-    "then": {{
-      "decision": "APPROVE" | "HOLD" | "DECLINE",
-      "reason": "ACCOUNT_TAKEOVER" | "MULE_ACTIVITY" | "SOCIAL_ENGINEERING_SCAM" | "CARD_TESTING" | "DORMANT_REACTIVATION" | "NONE",
-      "freeze": true | false
-    }},
-    "stop": true | false
-  }}
-]
-
-CRITICAL COMPILATION RULES (FOLLOW LITERALLY):
+CRITICAL RULES:
 1. NEVER SUBSTITUTE APPROXIMATE KEYWORDS:
-   - Every fact keyword MUST match the exact meaning, event types, key (account vs customer vs device vs card vs payee), time window, filter, and current-event inclusion/exclusion defined in the Keyword Table (§2).
-   - If a rule mentions ANY concept, field, or feature window NOT defined in the Keyword Table (for example an undefined window such as "failed logins in the 10 minutes before this event" when only 20, 25, 30, 45, 60 exist, or a "risk score", or an unlisted feature), NEVER substitute a nearby keyword! Emit a descriptive unlisted keyword name (such as `f.failed_logins_10m` or `risk_score`) so the rule engine treats it as missing (`null`) per §1.4 and §1.6(5).
-   - Pay close attention to pairs of similar features in §2 that differ by window, key, event types, or whether the current event counts:
-     * `f.out_sum_30m` (current event does NOT count) vs `f.out_sum_30m_inc` (current event ALSO counts).
-     * `f.payers_60m` (current event does NOT count) vs `f.senders_to_cp_60m` (current event ALSO counts).
-     * `f.card_max_30m` (current event does NOT count) vs `f.card_max_120m` (current event ALSO counts).
-     * `f.failed_25m` vs `f.failed_logins_20m`/`30m`/`45m`/`60m` (same customer) vs `f.dev_fail_30m` (same device).
-     * `f.out_cnt_60m` vs `f.out_count_10m`/`15m`/`20m`/`25m`/`30m`.
-     * `f.cashouts_10m` (same account) vs `f.cash_count_60m` (same customer).
-     * `f.last_memo` (transfers only) vs `f.last_out_memo` (transfers or MFS cash-outs).
-     * `f.card_cnt_5m`, `f.card_count_10m`, `f.card_txn_15m`, `f.card_30m`.
+- Keyword must match exact meaning, event types, join key (account_id/customer.id/device_id/card_id/counterparty.account_id), filter, window, and current-event inclusion (inc vs exc) in §2.
+- For ANY concept, field, or window NOT in §2 (e.g. failed logins in 10m when only 20/25/30/45/60 exist, risk score, unlisted field/feature), NEVER substitute a nearby keyword; emit a descriptive unlisted name (e.g. f.failed_logins_10m, risk_score) so the engine treats it as missing (null).
+- Watch near-duplicates: f.out_sum_30m(exc) vs f.out_sum_30m_inc(inc); f.payers_60m(exc) vs f.senders_to_cp_60m(inc) vs f.cp_senders_30m(inc) vs f.senders_15m(inc); f.card_max_30m(exc) vs f.card_max_120m(inc); f.failed_25m & f.failed_logins_{20,30,45,60}m (customer.id) vs f.dev_fail_30m (device_id); f.out_cnt_60m vs f.out_count_{10,15,20,25,30}m; f.cashouts_10m (account_id) vs f.cash_count_60m (customer.id); f.last_memo (TRANSFER) vs f.last_out_memo (TRANSFER,MFS_CASHOUT); f.card_cnt_5m/f.card_count_10m/f.card_txn_15m/f.card_30m.
 
 2. PRESERVE EXACT JSON TYPES:
-   - Types are strict: JSON strings, integers, and booleans are completely distinct (`true != 1`, `"7000" != 7000`).
-   - Whenever the rule text explicitly names a type (e.g. "the number 1" -> integer `1`, "the string \\"7000\\"" -> string `"7000"`, `true`/`false` -> boolean `true`/`false`), emit that EXACT JSON type in `"value"` without coercing it.
-   - Keep exact casing, spacing, and Bangla/Unicode characters inside quoted string literals.
+- Strict JSON types: strings, arbitrary-precision integers, booleans (true!=1, "7000"!=7000).
+- When text names a type ("the number 1"->1, "the string \\"7000\\""->"7000", true/false->bool, null->null), emit that exact JSON type without coercion. Keep exact case, spacing, and Bangla/Unicode in double-quoted literals.
 
-3. EXACT OPERATORS & BOUNDARY MAPPING (§1.4, §1.7):
-   - "X or more", "at least X" -> `"gte"`
-   - "X or less", "no more than X" -> `"lte"`
-   - "more than X" -> `"gt"`
-   - "less than X" -> `"lt"`
-   - "is", "equals" -> `"eq"`
-   - "is not equal to", "is something other than" -> `"neq"` (NEVER use `not_in` for "is not equal to")
-   - "is one of" -> `"in"` with a JSON array `"value"` (even for 1 element or an empty array `[]`)
-   - "is none of" -> `"not_in"` with a JSON array `"value"` (even for 1 element or an empty array `[]`)
-   - "contains any of these, ignoring case" -> `"contains_any"` with a JSON array of strings `"value"`
-   - "is missing or null" -> `"is_missing"` (set `"value": null`)
-   - "it is not the case that ..." -> `{{"not": <condition>}}`
-   - Empty condition groups: `{{"all": []}}` (always true) and `{{"any": []}}` (always false).
+3. §1.7 DESK CONVENTIONS:
+- Numbers: exact digits (50000, 60, -5); "Taka"/"minutes" may follow. Open text (memos, names, geos, categories, reset methods): verbatim in double quotes.
+- Published enums may be in plain words fitting one value ("sent by RTGS"->"RTGS", "elderly"->"ELDERLY", "aged 60 or more"->"60+", "online"->"ONLINE", "point of sale"->"POS").
+- Ops: "X or more"/"at least X"->gte; "X or less"/"no more than X"->lte; "more than X"->gt; "less than X"->lt; "is"/"equals"->eq; "is not equal to"/"is something other than"->neq (NEVER not_in); "it is not the case that ..."->{"not":<cond>}; "is missing or null"->is_missing; "is one of"->in (array); "is none of"->not_in (array, incl 1-item or []); "contains any of these, ignoring case"->contains_any; empty all ("all of an empty list... always true")->{"all":[]}; empty any ("any of an empty list... never true")->{"any":[]}.
+- Grouping: "both..and"/"all of these"/"three things"->all; "either..or"/"any one of these"->any.
+- Nothing extra: translate ONLY what is said. "it's a transfer to a payee they have never paid before"->{"fact":"counterparty.is_new","op":"eq","value":true} (do NOT add event.type=="TRANSFER" unless separately stated).
+- Outcomes: approve it->APPROVE, hold it (for the analysts)->HOLD, decline it->DECLINE; reasons: account takeover->ACCOUNT_TAKEOVER, mule activity->MULE_ACTIVITY, social engineering scam->SOCIAL_ENGINEERING_SCAM, card testing->CARD_TESTING, dormant reactivation->DORMANT_REACTIVATION, no fraud reason->NONE; freeze: true ONLY if DECLINE and "freeze the account", else false; stop: "don't check any further rules"->true, "keep checking the rest" (continue)->false.
 
-4. NOTHING EXTRA & IMPLICIT BUILT-IN FACTS (§1.7):
-   - Translate ONLY what the rule says. Do NOT add extra conditions or custom fraud heuristics.
-   - Notice from Night 0 (R-1 / R-2): "it's a transfer to a payee they have never paid before" maps directly to `{{"fact": "counterparty.is_new", "op": "eq", "value": true}}` (do NOT add an extra `event.type == "TRANSFER"` leaf unless the text separately states the event type).
+§2 KEYWORD TABLE (COMPLETE):
+[EVENT TYPES (12)] OUT4=TRANSFER,MFS_CASHOUT,CARD_TXN,BILL_PAY ("outgoing payments")
+LOGIN(login:device,geo,success); DEVICE_CHANGE(device change:old->new); SIM_SWAP(SIM swap); PASSWORD_RESET(password reset:method e.g. SMS_OTP,CALL_CENTER); BENEFICIARY_ADD(beneficiary add:saved payee); TRANSFER(transfer:payee over rail); MFS_CASHOUT(MFS cash-out:via agent); CARD_TXN(card payment:merchant,online/POS); BILL_PAY(bill payment:electricity,gas,...); SALARY_CREDIT(salary credit); REMITTANCE_IN(incoming remittance); ANALYST_VERDICT(analyst verdict:FRAUD/LEGIT on ref_seq).
 
-5. EXACT OUTCOME FIELDS (§1.7):
-   - `then.decision`: `"APPROVE"` ("approve it"), `"HOLD"` ("hold it"), `"DECLINE"` ("decline it").
-   - `then.reason`: `"ACCOUNT_TAKEOVER"`, `"MULE_ACTIVITY"`, `"SOCIAL_ENGINEERING_SCAM"`, `"CARD_TESTING"`, `"DORMANT_REACTIVATION"`, or `"NONE"` ("with no fraud reason").
-   - `then.freeze`: `true` ONLY when `decision == "DECLINE"` AND the text explicitly says `"freeze the account"`; otherwise `false`.
-   - `stop`: `true` when the text says `"don't check any further rules"`, `false` when it says `"keep checking the rest"`.
+[EVENT FIELDS (36)]
+event.type; event.amount (whole Taka,money); event.account_id (own account,money); event.customer.id; event.customer.segment (STUDENT,SALARIED,BUSINESS,ELDERLY,EXPAT_FAMILY,GENERAL); event.customer.age_band (18-25,26-35,36-45,46-59,60+); event.customer.account_age_days; event.customer.last_active_days (before tonight); event.customer.avg_monthly_out; event.customer.home_geo (usual city/district); event.geo (TRANSFER,MFS_CASHOUT,LOGIN); event.device_id (TRANSFER,LOGIN,PASSWORD_RESET); event.rail (NPSB,BEFTN,RTGS,INTERNAL;TRANSFER); event.memo (TRANSFER,MFS_CASHOUT;may be absent/null); event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen (date or null) (TRANSFER); event.agent_id (MFS_CASHOUT); event.card_id, event.merchant.id, event.merchant.category (e.g. GROCERY), event.merchant.country (e.g. BD), event.entry_mode (ONLINE,POS) (CARD_TXN); event.biller_category (e.g. ELECTRICITY;BILL_PAY); event.source (SALARY_CREDIT); event.source_country (REMITTANCE_IN); event.success (bool;LOGIN); event.old_device_id, event.new_device_id (DEVICE_CHANGE); event.method (e.g. SMS_OTP,CALL_CENTER;PASSWORD_RESET); event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name (BENEFICIARY_ADD); event.ref_seq, event.verdict (FRAUD,LEGIT) (ANALYST_VERDICT).
 
-================================================================================
-SPECIFICATION DOCUMENT 1: RULE LANGUAGE (§1.1–§1.8)
-================================================================================
-{rule_language_md}
+[BUILT-IN FACTS (8)]
+account.balance (int, spendable before event, money-out)
+txn.hour (int, Dhaka hour 0-23, money-out)
+txn.geo_is_home (bool, geo==customer.home_geo, money-out w/ geo)
+txn.amount_pct_of_monthly_avg (int, floor(amount*100/max(1,avg_monthly_out)), money-out)
+counterparty.is_new (bool, first_seen is null, transfer to payee never paid before, TRANSFER)
+counterparty.first_seen_days (int, Dhaka calendar days since first paid, missing if null, TRANSFER)
+counterparty.confirmed_fraud (bool, analysts confirmed payee fraudster via FRAUD verdict on earlier transfer, TRANSFER)
+counterparty.mins_since_beneficiary_add (int, full mins since customer last added payee as beneficiary, missing if never, TRANSFER)
 
-================================================================================
-SPECIFICATION DOCUMENT 2: KEYWORD TABLE (§2)
-================================================================================
-{keyword_table_md}
-"""
+[FEATURES (49 concrete f.*)]
+Format: keyword: metric, types, join_key, window. ONLY listed keywords/windows exist!
+Defaults: win=[t-W,t] both ends incl; cur=exc (current excluded) unless [inc] (current also counts if qualifies); empty=0 for count/sum/distinct, missing for max/latest/mins; distinct=type-strict; sum skips events w/o amount; mins=floor mins since latest earlier.
+f.agents_90m: distinct agent_id, MFS_CASHOUT, account_id, 90m [inc]
+f.bills_20m: count, BILL_PAY, account_id, 20m
+f.card_30m: count, CARD_TXN, card_id, 30m
+f.card_cnt_5m: count, CARD_TXN, card_id, 5m
+f.card_count_10m: count, CARD_TXN, card_id, 10m
+f.card_max_120m: max amount, CARD_TXN, card_id, 120m [inc]
+f.card_max_30m: max amount, CARD_TXN, card_id, 30m
+f.card_txn_15m: count, CARD_TXN, card_id, 15m
+f.cash_count_60m: count, MFS_CASHOUT, customer.id, 60m
+f.cash_max_45m: max amount, MFS_CASHOUT, account_id, 45m
+f.cashouts_10m: count, MFS_CASHOUT, account_id, 10m
+f.cp_senders_30m: distinct account_id, TRANSFER, counterparty.account_id, 30m [inc]
+f.cust_amt_60m: sum amount, TRANSFER+LOGIN, customer.id, 60m
+f.dev_big_60m: count(amount>=10000), TRANSFER+MFS_CASHOUT, device_id, 60m
+f.dev_fail_30m: count(success==false), LOGIN, device_id, 30m
+f.dev_people_60m: distinct customer.id, LOGIN+TRANSFER, device_id, 60m
+f.devices_60m: distinct device_id, LOGIN, customer.id, 60m
+f.failed_25m: count(success==false), LOGIN, customer.id, 25m
+f.failed_logins_20m,f.failed_logins_30m,f.failed_logins_45m,f.failed_logins_60m: count(success==false), LOGIN, customer.id, Nm
+f.last_memo: latest memo, TRANSFER, account_id, earlier
+f.last_out_memo: latest memo, TRANSFER+MFS_CASHOUT, account_id, earlier
+f.last_reset_method: latest method, PASSWORD_RESET, customer.id, earlier
+f.mins_since_device_change: mins, DEVICE_CHANGE, customer.id, earlier
+f.mins_since_fail: mins(success==false), LOGIN, customer.id, earlier
+f.mins_since_login: mins(success==true), LOGIN, customer.id, earlier
+f.mins_since_out: mins, OUT4, account_id, earlier
+f.mins_since_reset: mins, PASSWORD_RESET, customer.id, earlier
+f.mins_since_sim_swap: mins, SIM_SWAP, customer.id, earlier
+f.new_device: latest new_device_id, DEVICE_CHANGE, customer.id, earlier
+f.out_cnt_60m: count, OUT4, account_id, 60m
+f.out_count_10m,f.out_count_15m,f.out_count_20m,f.out_count_25m,f.out_count_30m: count, OUT4, account_id, Nm
+f.out_new_sum_90m: sum amount(counterparty.first_seen missing/null), TRANSFER, account_id, 90m
+f.out_sum_30m_inc: sum amount, OUT4, account_id, 30m [inc]
+f.out_sum_15m,f.out_sum_30m,f.out_sum_60m,f.out_sum_90m: sum amount, OUT4, account_id, Nm
+f.payers_60m: distinct account_id, TRANSFER, counterparty.account_id, 60m
+f.senders_15m: distinct account_id, TRANSFER, counterparty.account_id, 15m [inc]
+f.senders_to_cp_60m: distinct account_id, TRANSFER, counterparty.account_id, 60m [inc]
+f.small_card_10m: count(amount<=100), CARD_TXN, card_id, 10m
+f.tr_max_60m: max amount, TRANSFER, account_id, 60m
+
+EXAMPLES (Night 0 R-1/R-2):
+R-ATO-02: "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
+-> {"id":"R-ATO-02","when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},"stop":true}
+R-ATO-03: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+-> {"id":"R-ATO-03","when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false},"stop":false}"""
     return _SYSTEM_INSTRUCTION_CACHE
 
 
@@ -495,16 +511,22 @@ async def _call_openai(
     api_key: str,
     timeout_seconds: float,
 ) -> list[dict[str, Any]]:
-    """Compile a single chunk via OpenAI JSON mode (`{"rules": [...]}`)."""
+    """Compile a chunk via OpenAI JSON mode (`{"rules": [...]}`), fanning out multi-rule chunks concurrently."""
+    if len(batch_items) > 1:
+        sub_results = await asyncio.gather(
+            *[
+                _call_openai([item], api_key=api_key, timeout_seconds=timeout_seconds)
+                for item in batch_items
+            ]
+        )
+        return [rule for group in sub_results for rule in group]
+
     active_client = _get_openai_client(api_key)
     model_name = get_configured_openai_model()
     system_instruction = build_system_instruction()
 
     user_prompt = (
-        "Compile each English rule below into the exact Night Watch JSON AST format.\n"
-        'Return ONLY a compact minified JSON object of the form {"rules":[...]} '
-        'wrapping the JSON array of compiled rule objects under the top-level "rules" key, '
-        "in the exact same order and preserving each rule's exact `id`.\n\n"
+        'Compile each rule into minified JSON {"rules":[...]} preserving exact id and order.\n\n'
         + json.dumps(batch_items, ensure_ascii=False, separators=(",", ":"))
     )
 
