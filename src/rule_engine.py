@@ -17,6 +17,12 @@ from src.session_store import Session
 # (decision, reason_codes, matched_rules, should_freeze, facts)
 RuleEvalResult = tuple[str, list[str], list[str], bool, dict[str, Any]]
 
+_DECISION_SEVERITY: dict[str, int] = {
+    "APPROVE": 0,
+    "HOLD": 1,
+    "DECLINE": 2,
+}
+
 
 def _is_strict_int(value: Any) -> bool:
     """Return True iff `value` is a JSON integer (Python `int`, never `bool`)."""
@@ -233,17 +239,16 @@ def evaluate_ruleset(
     active = session.active_rules if ruleset is None else ruleset
     default_cfg = active.get("default") if isinstance(active, dict) else None
     if isinstance(default_cfg, dict):
-        decision: str = default_cfg.get("decision", "APPROVE")
+        default_decision: str = default_cfg.get("decision", "APPROVE")
         default_reason: str = default_cfg.get("reason", "NONE")
     else:
-        decision = "APPROVE"
+        default_decision = "APPROVE"
         default_reason = "NONE"
 
     enabled_rules = get_sorted_enabled_rules(active)
 
     matched_rules: list[str] = []
-    collected_reasons: list[str] = []
-    any_decline_freeze = False
+    matched_entries: list[tuple[str, str, bool]] = []
     fact_cache: dict[str, Any] = {}
 
     for rule in enabled_rules:
@@ -251,21 +256,35 @@ def evaluate_ruleset(
             matched_rules.append(rule["id"])
             then = rule["then"]
             rule_decision: str = then["decision"]
-            decision = rule_decision
-            if rule_decision == "DECLINE" and then.get("freeze", False) is True:
-                any_decline_freeze = True
             rule_reason: str = then.get("reason", "NONE")
-            if rule_reason != "NONE" and rule_reason not in collected_reasons:
-                collected_reasons.append(rule_reason)
+            rule_freeze: bool = rule_decision == "DECLINE" and then.get("freeze", False) is True
+            matched_entries.append((rule_decision, rule_reason, rule_freeze))
             if rule.get("stop", False) is True:
                 break
 
-    if not matched_rules:
+    if not matched_entries:
+        decision = default_decision
         reason_codes = [default_reason]
+        should_freeze = False
     else:
+        decision = max(
+            (d for d, _, _ in matched_entries),
+            key=lambda d: _DECISION_SEVERITY.get(d, -1),
+        )
+        collected_reasons: list[str] = []
+        for rule_decision, rule_reason, _ in matched_entries:
+            if (
+                rule_decision == decision
+                and rule_reason != "NONE"
+                and rule_reason not in collected_reasons
+            ):
+                collected_reasons.append(rule_reason)
         reason_codes = collected_reasons if collected_reasons else ["NONE"]
-
-    should_freeze = (decision == "DECLINE") and any_decline_freeze
+        should_freeze = decision == "DECLINE" and any(
+            rule_freeze
+            for rule_decision, _, rule_freeze in matched_entries
+            if rule_decision == "DECLINE"
+        )
 
     # Collect all known built-in & f.* facts referenced by ALL enabled rules
     # (even rules not reached due to `stop: true` or short-circuited branches).

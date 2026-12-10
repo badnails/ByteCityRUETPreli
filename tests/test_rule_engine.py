@@ -551,14 +551,8 @@ def test_priority_and_code_point_id_tie_breaking() -> None:
     decision, reason_codes, matched_rules, should_freeze, facts = evaluate_ruleset(session, evt)
     assert matched_rules == ["R-Z-FIRST", "R-10", "R-2", "R-A", "R-a", "R-\u00e9", "R-0-LAST"]
     assert decision == "DECLINE"
-    # Deduplicated in evaluation order, excluding "NONE" since fraud reasons exist
-    assert reason_codes == [
-        "ACCOUNT_TAKEOVER",
-        "MULE_ACTIVITY",
-        "SOCIAL_ENGINEERING_SCAM",
-        "CARD_TESTING",
-        "DORMANT_REACTIVATION",
-    ]
+    # Only matched rules matching the winning decision ("DECLINE") contribute reason_codes
+    assert reason_codes == ["ACCOUNT_TAKEOVER"]
     assert should_freeze is False
     assert facts == {}
 
@@ -613,11 +607,14 @@ def test_stop_false_multi_rule_and_freeze_propagation_when_final_decline() -> No
     assert session.accounts["A-101"].frozen is True
 
 
-@pytest.mark.parametrize("override_decision", ["HOLD", "APPROVE"])
-def test_freeze_not_applied_when_later_rule_overrides_decline(override_decision: str) -> None:
-    """§10.2 step 6: freeze applies ONLY if final decision is DECLINE."""
+@pytest.mark.parametrize("less_strict_decision", ["HOLD", "APPROVE"])
+def test_strictest_decision_wins_and_preserves_freeze_over_less_strict_match(
+    less_strict_decision: str,
+) -> None:
+    """Organizer clarification: strictest decision (DECLINE > HOLD > APPROVE) wins
+    across matched rules; a later HOLD/APPROVE match does not downgrade DECLINE or freeze."""
     ruleset = {
-        "version": "R-FREEZE-OVERRIDE",
+        "version": "R-STRICTEST-FREEZE",
         "default": {"decision": "APPROVE", "reason": "NONE"},
         "rules": [
             {
@@ -629,11 +626,11 @@ def test_freeze_not_applied_when_later_rule_overrides_decline(override_decision:
                 "stop": False,
             },
             {
-                "id": "R-OVERRIDE",
+                "id": "R-LESS-STRICT",
                 "priority": 20,
                 "enabled": True,
                 "when": {"all": []},
-                "then": {"decision": override_decision, "reason": "NONE"},
+                "then": {"decision": less_strict_decision, "reason": "MULE_ACTIVITY"},
                 "stop": True,
             },
         ],
@@ -642,11 +639,82 @@ def test_freeze_not_applied_when_later_rule_overrides_decline(override_decision:
     status, body = process_event(session, make_transfer(amount=5000))
 
     assert status == 200
-    assert body["decision"] == override_decision
+    assert body["decision"] == "DECLINE"
     assert body["reason_codes"] == ["ACCOUNT_TAKEOVER"]
-    assert body["matched_rules"] == ["R-DECLINE-FREEZE", "R-OVERRIDE"]
-    assert body["actions"] == []
-    assert session.accounts["A-101"].frozen is False
+    assert body["matched_rules"] == ["R-DECLINE-FREEZE", "R-LESS-STRICT"]
+    assert body["actions"] == [{"type": "FREEZE", "account_id": "A-101"}]
+    assert session.accounts["A-101"].frozen is True
+
+
+def test_strictest_decision_decline_then_hold_keeps_only_winning_decision_reasons() -> None:
+    """Rule 1 DECLINE (stop=False, reason A) + Rule 2 HOLD (reason B) ->
+    winning decision DECLINE, matched_rules [R1, R2], reason_codes [A]."""
+    ruleset = {
+        "version": "R-STRICTEST-REASONS",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R1",
+                "priority": 10,
+                "enabled": True,
+                "when": {"all": []},
+                "then": {"decision": "DECLINE", "reason": "A", "freeze": False},
+                "stop": False,
+            },
+            {
+                "id": "R2",
+                "priority": 20,
+                "enabled": True,
+                "when": {"all": []},
+                "then": {"decision": "HOLD", "reason": "B"},
+                "stop": False,
+            },
+        ],
+    }
+    session = make_session(ruleset)
+    decision, reason_codes, matched_rules, should_freeze, facts = evaluate_ruleset(
+        session, make_transfer()
+    )
+    assert decision == "DECLINE"
+    assert matched_rules == ["R1", "R2"]
+    assert reason_codes == ["A"]
+    assert should_freeze is False
+    assert facts == {}
+
+
+def test_same_winning_decision_omits_none_alongside_real_reason() -> None:
+    """Two matched rules with the same winning decision, one with NONE and one with VELOCITY
+    -> reason_codes is ['VELOCITY'] (no NONE alongside real reasons)."""
+    ruleset = {
+        "version": "R-NONE-FILTER",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-NONE",
+                "priority": 10,
+                "enabled": True,
+                "when": {"all": []},
+                "then": {"decision": "HOLD", "reason": "NONE"},
+                "stop": False,
+            },
+            {
+                "id": "R-VELOCITY",
+                "priority": 20,
+                "enabled": True,
+                "when": {"all": []},
+                "then": {"decision": "HOLD", "reason": "VELOCITY"},
+                "stop": False,
+            },
+        ],
+    }
+    session = make_session(ruleset)
+    decision, reason_codes, matched_rules, should_freeze, _ = evaluate_ruleset(
+        session, make_transfer()
+    )
+    assert decision == "HOLD"
+    assert matched_rules == ["R-NONE", "R-VELOCITY"]
+    assert reason_codes == ["VELOCITY"]
+    assert should_freeze is False
 
 
 def test_non_matching_stop_rule_does_not_stop_and_none_reasons_handled() -> None:

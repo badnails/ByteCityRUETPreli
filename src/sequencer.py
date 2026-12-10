@@ -19,8 +19,9 @@ EventHandler = Callable[[Session, dict[str, Any]], EventResponse | Awaitable[Eve
 
 
 def canonicalize_payload(payload: dict[str, Any]) -> str:
-    """Serialize a JSON payload canonically for exact equality comparison."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    """Serialize a JSON payload canonically for exact equality comparison, ignoring `received_at`."""
+    filtered = {k: v for k, v in payload.items() if k != "received_at"}
+    return json.dumps(filtered, sort_keys=True, separators=(",", ":"))
 
 
 async def sequence_event(

@@ -595,3 +595,43 @@ def test_cross_session_isolation_gap_in_a_never_delays_b() -> None:
             assert a_elapsed_ms >= 1400.0
 
     asyncio.run(scenario())
+
+
+def test_duplicate_with_different_received_at_replays_cached_response() -> None:
+    call_count: dict[int, int] = {}
+
+    def handler(session: Session, event: dict[str, Any]) -> EventResponse:
+        seq = event["seq"]
+        call_count[seq] = call_count.get(seq, 0) + 1
+        return (
+            200,
+            {
+                "decision": "ACK",
+                "reason_codes": ["NONE"],
+                "matched_rules": [],
+                "actions": [],
+                "calls": call_count[seq],
+            },
+        )
+
+    set_event_handler(handler)
+
+    async def scenario() -> None:
+        async with make_async_client() as client:
+            start_evt = make_session_start("S-RECV", seq=1)
+            assert (await client.post("/decide", json=start_evt)).status_code == 200
+
+            login_evt = make_login("S-RECV", seq=2, device_id="D-99")
+            r1 = await client.post("/decide", json=login_evt)
+            assert r1.status_code == 200
+            assert r1.json()["calls"] == 1
+
+            # Identical payload except different received_at -> 200 cached replay (not 409)
+            dup_diff_recv = copy.deepcopy(login_evt)
+            dup_diff_recv["received_at"] = "2026-12-10T22:35:00+06:00"
+            r2 = await client.post("/decide", json=dup_diff_recv)
+            assert r2.status_code == 200
+            assert r2.json() == r1.json()
+            assert call_count[2] == 1
+
+    asyncio.run(scenario())
