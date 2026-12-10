@@ -13,12 +13,11 @@ from src.ledger import (
     freeze_account,
     try_consume_hold_capacity,
 )
+from src.rule_engine import RuleEvalResult, evaluate_ruleset
 from src.sequencer import EventResponse
 from src.session_store import Session
 from src.validator import MONEY_IN_TYPES, MONEY_OUT_TYPES
 
-# (decision, reason_codes, matched_rules, should_freeze, facts)
-RuleEvalResult = tuple[str, list[str], list[str], bool, dict[str, Any]]
 RuleEvaluator = Callable[[Session, dict[str, Any]], RuleEvalResult]
 
 
@@ -29,21 +28,16 @@ def _record_event(session: Session, event: dict[str, Any]) -> None:
 
 
 def evaluate_rules(session: Session, event: dict[str, Any]) -> RuleEvalResult:
-    """Rule engine hook (Step 4).
+    """Evaluate the session's active compiled ruleset against `event` (Step 4)."""
+    return evaluate_ruleset(session, event)
 
-    Milestone 3 stub: returns the active ruleset's `default` outcome with no matched
-    rules, no freeze, and empty `facts`. Replaced by the feature store + AST evaluator
-    in Milestones 4–6.
-    """
-    ruleset = session.active_rules
-    default_cfg = ruleset.get("default") if isinstance(ruleset, dict) else None
-    if isinstance(default_cfg, dict):
-        decision = default_cfg.get("decision", "APPROVE")
-        reason = default_cfg.get("reason", "NONE")
-    else:
-        decision = "APPROVE"
-        reason = "NONE"
-    return decision, [reason], [], False, {}
+
+def _format_fact_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
 def _format_rule_explanation(
@@ -51,17 +45,24 @@ def _format_rule_explanation(
     reason_codes: list[str],
     matched_rules: list[str],
     actions: list[dict[str, Any]],
+    facts: dict[str, Any] | None = None,
 ) -> str:
     if reason_codes == ["HOLD_CAPACITY_EXCEEDED"]:
         rules_desc = ", ".join(matched_rules) if matched_rules else "default"
-        return f"APPROVE (HOLD_CAPACITY_EXCEEDED; matched {rules_desc})."
-    if matched_rules:
+        base = f"APPROVE (HOLD_CAPACITY_EXCEEDED; matched {rules_desc})"
+    elif matched_rules:
         freeze_suffix = " [FREEZE]" if actions else ""
-        return (
+        base = (
             f"{decision} by {', '.join(matched_rules)} "
-            f"({', '.join(reason_codes)}){freeze_suffix}."
+            f"({', '.join(reason_codes)}){freeze_suffix}"
         )
-    return f"{decision} by default ({', '.join(reason_codes)})."
+    else:
+        base = f"{decision} by default ({', '.join(reason_codes)})"
+
+    if facts:
+        facts_str = ", ".join(f"{k}={_format_fact_value(v)}" for k, v in facts.items())
+        return f"{base}; facts: {facts_str}."
+    return f"{base}."
 
 
 def process_event(
@@ -187,7 +188,7 @@ def process_event(
         balance_after = account.available_balance
 
     _record_event(session, event)
-    explanation = _format_rule_explanation(decision, reason_codes, matched_rules, actions)
+    explanation = _format_rule_explanation(decision, reason_codes, matched_rules, actions, facts)
 
     return (
         200,
