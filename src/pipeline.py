@@ -75,7 +75,9 @@ def process_event(
 
     # Non-money events bypass the 7-step pipeline and return ACK.
     if event_type not in MONEY_IN_TYPES and event_type not in MONEY_OUT_TYPES:
-        if event_type == "ANALYST_VERDICT":
+        if event_type == "SESSION_START":
+            session.active_rules = event["config"]["rules"]
+        elif event_type == "ANALYST_VERDICT":
             apply_analyst_verdict(
                 accounts=session.accounts,
                 holds=session.holds,

@@ -249,6 +249,8 @@ def validate_event(
 
     # Event-specific validation (§7.3–§7.7)
     if event_type == "SESSION_START":
+        if payload["seq"] != 1:
+            raise ValidationError(ERR_INVALID_FIELD)
         _validate_config(payload)
     elif event_type == "SESSION_END":
         pass

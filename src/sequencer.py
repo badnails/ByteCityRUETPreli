@@ -43,8 +43,8 @@ async def sequence_event(
                         return status, body
                     return 409, {"error": ERR_PAYLOAD_MISMATCH}
 
-                # 2. Permanently skipped or behind next_seq without having been processed
-                if seq in session.skipped_seqs or seq < session.next_seq:
+                # 2. Permanently skipped (behind next_seq without having been processed)
+                if seq < session.next_seq:
                     return 409, {"error": ERR_STALE_SEQ}
 
                 # 3. Duplicate/conflict arriving while this exact seq is currently executing
@@ -53,6 +53,14 @@ async def sequence_event(
                         return 409, {"error": ERR_PAYLOAD_MISMATCH}
                     await session.condition.wait()
                     continue
+
+                # 3b. Conflict or duplicate arriving when an earlier waiter already owns `seq`
+                if not is_waiting and seq in session.waiting:
+                    if session.waiting[seq] != canonical:
+                        return 409, {"error": ERR_PAYLOAD_MISMATCH}
+                    if seq == session.next_seq:
+                        await session.condition.wait()
+                        continue
 
                 # 4. It is our turn and no other seq is executing in this session
                 if seq == session.next_seq and session.in_flight_seq is None:
@@ -76,8 +84,12 @@ async def sequence_event(
                         session.waiting_counts[seq] = 1
                     is_waiting = True
 
-                # 6. If next_seq is currently executing, wait for it without starting a gap timer
-                if session.in_flight_seq is not None:
+                # 6. If next_seq is currently executing or already buffered in waiting,
+                #    wait for it without starting a gap timer
+                if session.in_flight_seq is not None or session.next_seq in session.waiting:
+                    if session.next_seq in session.waiting:
+                        session.gap_target_seq = None
+                        session.gap_deadline = None
                     await session.condition.wait()
                     continue
 
@@ -91,10 +103,7 @@ async def sequence_event(
                 if remaining <= 0:
                     future_waiting = [s for s in session.waiting if s > session.next_seq]
                     if future_waiting:
-                        lowest_waiting = min(future_waiting)
-                        for missing in range(session.next_seq, lowest_waiting):
-                            session.skipped_seqs.add(missing)
-                        session.next_seq = lowest_waiting
+                        session.next_seq = min(future_waiting)
                         session.gap_target_seq = None
                         session.gap_deadline = None
                         session.condition.notify_all()
@@ -114,6 +123,7 @@ async def sequence_event(
                     if not session.waiting:
                         session.gap_target_seq = None
                         session.gap_deadline = None
+                    session.condition.notify_all()
 
     # Execute handler outside the condition lock (strictly serialized by in_flight_seq)
     try:

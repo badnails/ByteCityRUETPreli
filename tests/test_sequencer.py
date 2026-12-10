@@ -152,7 +152,7 @@ def test_in_order_sequence() -> None:
     sess = session_store.get("S-ORD")
     assert sess is not None
     assert sess.next_seq == 5
-    assert sess.skipped_seqs == set()
+    assert sorted(sess.processed) == [1, 2, 3, 4]
 
 
 def test_ooo_wave_4_then_3_completes_fast_and_in_order() -> None:
@@ -250,7 +250,7 @@ def test_dropped_seq_waits_gap_timeout_and_late_arrival_is_stale() -> None:
     assert executed == [1, 2, 4, 5]
     sess = session_store.get("S-GAP")
     assert sess is not None
-    assert sess.skipped_seqs == {3}
+    assert 3 not in sess.processed and 3 < sess.next_seq
     assert sess.next_seq == 6
 
 

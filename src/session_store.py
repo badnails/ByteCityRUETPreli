@@ -35,7 +35,6 @@ class Session:
     # Sequencer & idempotency state
     next_seq: int = 1
     processed: dict[int, ProcessedEntry] = field(default_factory=dict)
-    skipped_seqs: set[int] = field(default_factory=set)
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
 
     # Internal OOO buffer & gap-timer coordination (guarded by `condition`)
@@ -52,13 +51,24 @@ class Session:
         config = payload["config"]
         gap_timeout_ms = config.get("gap_timeout_ms", DEFAULT_GAP_TIMEOUT_MS)
         accounts = init_accounts(config["accounts"])
+        raw_rules = config["rules"]
+        default_rule = (
+            raw_rules["default"]
+            if isinstance(raw_rules, dict) and "default" in raw_rules
+            else {"decision": "APPROVE", "reason": "NONE"}
+        )
+        initial_rules: dict[str, Any] = {
+            "version": raw_rules.get("version", "") if isinstance(raw_rules, dict) else "",
+            "default": default_rule,
+            "rules": [],
+        }
         return cls(
             session_id=payload["session_id"],
             config=config,
             gap_timeout_ms=gap_timeout_ms,
             accounts=accounts,
             account_ids=frozenset(accounts.keys()),
-            active_rules=config["rules"],
+            active_rules=initial_rules,
         )
 
 
