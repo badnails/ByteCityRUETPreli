@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -10,6 +11,8 @@ from src.pipeline import process_event_async
 from src.sequencer import EventHandler, sequence_event
 from src.session_store import SessionStore
 from src.validator import ValidationError, validate_request
+
+load_dotenv(override=False)
 
 app = FastAPI(title="Night Watch Fraud Engine")
 
@@ -39,6 +42,7 @@ async def health() -> dict[str, str]:
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
     raw_body = await request.body()
+    session_store.maybe_evict()
     try:
         payload = validate_request(raw_body, session_store.session_accounts)
     except ValidationError as exc:

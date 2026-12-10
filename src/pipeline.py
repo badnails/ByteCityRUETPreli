@@ -96,6 +96,8 @@ def process_event(
             )
         elif event_type == "RULES_UPDATE":
             session.active_rules = event["rules"]
+        elif event_type == "SESSION_END":
+            session.mark_ended()
 
         _record_event(session, event)
         return (

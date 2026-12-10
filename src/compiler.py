@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite"
 DEFAULT_TIMEOUT_SECONDS = 6.5
+MAX_RULES_PER_CHUNK = 4
 
 VALID_OPERATORS: frozenset[str] = frozenset(
     {
@@ -56,6 +57,12 @@ _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 # maps exact `rule["text"]` -> {"when": ..., "then": ..., "stop": ...}
 _RULE_CACHE: dict[str, dict[str, Any]] = {}
 
+# Per-event-loop in-flight rule compilation registry:
+# maps loop -> {exact `rule["text"]` -> asyncio.Future[template]}
+_IN_FLIGHT_BY_LOOP: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Future[dict[str, Any]]]
+] = weakref.WeakKeyDictionary()
+
 # Per-event-loop GenAI client cache keyed by api_key for connection reuse without cross-loop leaks
 _CLIENT_CACHE: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = (
     weakref.WeakKeyDictionary()
@@ -69,13 +76,23 @@ class CompilationError(Exception):
 
 
 def clear_rule_cache() -> None:
-    """Clear the global in-memory rule compilation cache."""
+    """Clear the global in-memory rule compilation cache and in-flight registry."""
     _RULE_CACHE.clear()
+    _IN_FLIGHT_BY_LOOP.clear()
 
 
 def get_rule_cache() -> dict[str, dict[str, Any]]:
     """Return the global in-memory rule compilation cache."""
     return _RULE_CACHE
+
+
+def _get_in_flight(loop: asyncio.AbstractEventLoop) -> dict[str, asyncio.Future[dict[str, Any]]]:
+    """Return the per-event-loop in-flight compilation map keyed by exact rule text."""
+    in_flight = _IN_FLIGHT_BY_LOOP.get(loop)
+    if in_flight is None:
+        in_flight = {}
+        _IN_FLIGHT_BY_LOOP[loop] = in_flight
+    return in_flight
 
 
 def get_configured_models() -> list[str]:
@@ -440,6 +457,101 @@ async def _call_gemini_with_fallback(
     ) from last_error
 
 
+async def _compile_chunk(
+    chunk_items: list[tuple[str, str, asyncio.Future[dict[str, Any]]]],
+    in_flight: dict[str, asyncio.Future[dict[str, Any]]],
+    *,
+    deadline: float,
+    timeout_seconds: float,
+    client: Any | None = None,
+) -> None:
+    """Compile one chunk of up to `MAX_RULES_PER_CHUNK` rules and resolve their in-flight futures."""
+    batch_items = [{"id": batch_id, "text": text} for batch_id, text, _ in chunk_items]
+    by_id = {batch_id: (text, fut) for batch_id, text, fut in chunk_items}
+
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CompilationError(
+                f"Rule compilation timed out after {timeout_seconds:.1f}s"
+            )
+
+        compiled_batch = await _call_gemini_with_fallback(
+            batch_items,
+            timeout_seconds=remaining,
+            client=client,
+        )
+
+        if len(compiled_batch) != len(batch_items):
+            raise CompilationError(
+                f"Expected {len(batch_items)} compiled rules, got {len(compiled_batch)}"
+            )
+
+        compiled_by_id: dict[str, dict[str, Any]] = {}
+        for item in compiled_batch:
+            item_id = item["id"]
+            if item_id in compiled_by_id:
+                raise CompilationError(f"Duplicate compiled rule id in response: {item_id!r}")
+            if item_id not in by_id:
+                raise CompilationError(f"Unexpected compiled rule id in response: {item_id!r}")
+            compiled_by_id[item_id] = item
+
+        if set(compiled_by_id.keys()) != set(by_id.keys()):
+            missing = sorted(set(by_id.keys()) - set(compiled_by_id.keys()))
+            raise CompilationError(f"Missing compiled rules for ids: {missing}")
+
+        for batch_id, (text, fut) in by_id.items():
+            item = compiled_by_id[batch_id]
+            template = {
+                "when": copy.deepcopy(item["when"]),
+                "then": copy.deepcopy(item["then"]),
+                "stop": item["stop"],
+            }
+            _RULE_CACHE[text] = template
+            if in_flight.get(text) is fut:
+                in_flight.pop(text, None)
+            if not fut.done():
+                fut.set_result(template)
+    except BaseException as exc:
+        err_msg = (
+            str(exc)
+            if isinstance(exc, CompilationError)
+            else "In-flight rule compilation was cancelled"
+            if isinstance(exc, asyncio.CancelledError)
+            else f"Rule compilation failed: {exc}"
+        )
+        for _, text, fut in chunk_items:
+            if in_flight.get(text) is fut:
+                in_flight.pop(text, None)
+            if not fut.done():
+                fut.set_exception(CompilationError(err_msg))
+                # Mark exception as retrieved to avoid unretrieved-future warnings when no waiters exist.
+                fut.exception()
+        raise
+
+
+async def _await_in_flight_future(
+    fut: asyncio.Future[dict[str, Any]],
+    *,
+    deadline: float,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Await a shared in-flight rule compilation future without cancelling it on waiter timeout."""
+    if fut.done():
+        return fut.result()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CompilationError(
+            f"Rule compilation timed out after {timeout_seconds:.1f}s waiting for in-flight rule"
+        )
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=remaining)
+    except TimeoutError as exc:
+        raise CompilationError(
+            f"Rule compilation timed out after {timeout_seconds:.1f}s waiting for in-flight rule"
+        ) from exc
+
+
 async def compile_ruleset(
     ruleset: Any,
     *,
@@ -448,8 +560,10 @@ async def compile_ruleset(
 ) -> dict[str, Any]:
     """Compile an English Night Watch ruleset into an executable AST ruleset.
 
+    - Zero-API-call fast path when there are no enabled rules or all enabled rules are cached.
     - Uses the global `_RULE_CACHE` keyed by exact `rule["text"]` across all sessions.
-    - Sends only uncached English rules in a single batched Gemini call.
+    - Coalesces concurrent compilations of the same uncached `rule["text"]` via per-rule futures.
+    - Splits > 4 unique uncached rules into concurrent chunks of at most 4 under the shared deadline.
     - Reassembles each rule with its original `id`, `priority`, and `enabled`.
     - Raises `CompilationError` on missing API key, timeout, API failure, or malformed AST.
     """
@@ -471,14 +585,17 @@ async def compile_ruleset(
             "rules": [],
         }
 
-    # Identify unique uncached English rule texts while preserving order
-    uncached_by_id: dict[str, str] = {}
-    uncached_batch: list[dict[str, str]] = []
-    seen_uncached_texts: set[str] = set()
+    # Pass 1: Validate rule entries and identify unique enabled English texts needing compilation.
+    # Disabled rules (`enabled is False`) are skipped from compilation so rulesets with no
+    # enabled rules hit the zero-API-call fast path.
+    uncached_candidates: list[tuple[int, dict[str, Any], str]] = []
+    seen_texts: set[str] = set()
 
     for idx, rule in enumerate(raw_rules):
         if not isinstance(rule, dict):
             raise CompilationError(f"Rule entry at index {idx} must be an object")
+        if rule.get("enabled", True) is False:
+            continue
         if "text" not in rule:
             # Pre-compiled AST rule (used in deterministic engine unit tests)
             if "when" not in rule or "then" not in rule:
@@ -489,62 +606,127 @@ async def compile_ruleset(
         if not isinstance(text, str) or not text.strip():
             raise CompilationError(f"Rule {rule.get('id')!r} has invalid 'text'")
 
-        if text not in _RULE_CACHE and text not in seen_uncached_texts:
-            seen_uncached_texts.add(text)
-            batch_id = rule.get("id")
-            if not isinstance(batch_id, str) or not batch_id or batch_id in uncached_by_id:
-                batch_id = f"__rule_{idx}"
-            uncached_by_id[batch_id] = text
-            uncached_batch.append({"id": batch_id, "text": text})
+        if text not in _RULE_CACHE and text not in seen_texts:
+            seen_texts.add(text)
+            uncached_candidates.append((idx, rule, text))
 
-    if uncached_batch:
-        compiled_batch = await _call_gemini_with_fallback(
-            uncached_batch,
-            timeout_seconds=timeout_seconds,
-            client=client,
-        )
+    resolved_templates: dict[str, dict[str, Any]] = {}
 
-        if len(compiled_batch) != len(uncached_batch):
-            raise CompilationError(
-                f"Expected {len(uncached_batch)} compiled rules, got {len(compiled_batch)}"
-            )
+    if uncached_candidates:
+        loop = asyncio.get_running_loop()
+        in_flight = _get_in_flight(loop)
 
-        compiled_by_id: dict[str, dict[str, Any]] = {}
-        for item in compiled_batch:
-            item_id = item["id"]
-            if item_id in compiled_by_id:
-                raise CompilationError(f"Duplicate compiled rule id in response: {item_id!r}")
-            if item_id not in uncached_by_id:
-                raise CompilationError(f"Unexpected compiled rule id in response: {item_id!r}")
-            compiled_by_id[item_id] = item
+        owned_items: list[tuple[str, str, asyncio.Future[dict[str, Any]]]] = []
+        awaited_items: list[tuple[str, asyncio.Future[dict[str, Any]]]] = []
+        used_batch_ids: set[str] = set()
 
-        if set(compiled_by_id.keys()) != set(uncached_by_id.keys()):
-            missing = sorted(set(uncached_by_id.keys()) - set(compiled_by_id.keys()))
-            raise CompilationError(f"Missing compiled rules for ids: {missing}")
+        # Pass 2 (synchronous, no await): atomically claim uncached texts or attach to in-flight futures.
+        for idx, rule, text in uncached_candidates:
+            cached = _RULE_CACHE.get(text)
+            if cached is not None:
+                resolved_templates[text] = cached
+                continue
+            existing_fut = in_flight.get(text)
+            if existing_fut is not None:
+                awaited_items.append((text, existing_fut))
+            else:
+                batch_id = rule.get("id")
+                if not isinstance(batch_id, str) or not batch_id or batch_id in used_batch_ids:
+                    batch_id = f"__rule_{idx}"
+                used_batch_ids.add(batch_id)
+                fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+                in_flight[text] = fut
+                owned_items.append((batch_id, text, fut))
 
-        for batch_id, text in uncached_by_id.items():
-            item = compiled_by_id[batch_id]
-            _RULE_CACHE[text] = {
-                "when": copy.deepcopy(item["when"]),
-                "then": copy.deepcopy(item["then"]),
-                "stop": item["stop"],
-            }
+        if owned_items or awaited_items:
+            deadline = time.monotonic() + timeout_seconds
+            tasks: list[Any] = []
+
+            for start in range(0, len(owned_items), MAX_RULES_PER_CHUNK):
+                chunk = owned_items[start : start + MAX_RULES_PER_CHUNK]
+                tasks.append(
+                    _compile_chunk(
+                        chunk,
+                        in_flight,
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                        client=client,
+                    )
+                )
+
+            for _, fut in awaited_items:
+                tasks.append(
+                    _await_in_flight_future(
+                        fut,
+                        deadline=deadline,
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
+
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            first_error: BaseException | None = None
+            for res in results:
+                if isinstance(res, BaseException):
+                    if first_error is None:
+                        first_error = res
+                    elif isinstance(res, asyncio.CancelledError) and not isinstance(
+                        first_error, asyncio.CancelledError
+                    ):
+                        first_error = res
+
+            if first_error is not None:
+                if isinstance(first_error, CompilationError):
+                    raise first_error
+                if isinstance(first_error, Exception):
+                    raise CompilationError(f"Rule compilation failed: {first_error}") from first_error
+                raise first_error
+
+            for _, text, fut in owned_items:
+                resolved_templates[text] = fut.result()
+            for text, fut in awaited_items:
+                resolved_templates[text] = fut.result()
 
     # Reassemble full compiled ruleset with each rule's `id`, `priority`, and `enabled`
     compiled_rules: list[dict[str, Any]] = []
     for rule in raw_rules:
         if "text" in rule:
-            template = copy.deepcopy(_RULE_CACHE[rule["text"]])
-            compiled_rules.append(
-                {
-                    "id": rule["id"],
-                    "priority": rule["priority"],
-                    "enabled": rule["enabled"],
-                    "when": template["when"],
-                    "then": template["then"],
-                    "stop": template["stop"],
-                }
-            )
+            text = rule["text"]
+            if rule.get("enabled", True) is False:
+                cached = _RULE_CACHE.get(text) if isinstance(text, str) else None
+                if cached is not None:
+                    template = copy.deepcopy(cached)
+                    compiled_rules.append(
+                        {
+                            "id": rule["id"],
+                            "priority": rule["priority"],
+                            "enabled": False,
+                            "when": template["when"],
+                            "then": template["then"],
+                            "stop": template["stop"],
+                        }
+                    )
+                else:
+                    compiled_rules.append(
+                        {
+                            "id": rule["id"],
+                            "priority": rule["priority"],
+                            "enabled": False,
+                        }
+                    )
+            else:
+                src_template = resolved_templates.get(text) or _RULE_CACHE[text]
+                template = copy.deepcopy(src_template)
+                compiled_rules.append(
+                    {
+                        "id": rule["id"],
+                        "priority": rule["priority"],
+                        "enabled": rule["enabled"],
+                        "when": template["when"],
+                        "then": template["then"],
+                        "stop": template["stop"],
+                    }
+                )
         else:
             compiled_rules.append(copy.deepcopy(rule))
 

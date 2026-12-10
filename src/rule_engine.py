@@ -78,11 +78,12 @@ def resolve_fact(
     return val
 
 
-def eval_operator(op: str, fact_val: Any, value: Any) -> bool:
+def eval_operator(op: str, fact_val: Any, value: Any = None) -> bool:
     """Evaluate a single leaf operator with strict JSON typing (§1.4).
 
     For every operator except `is_missing`, a missing (`None`) fact or type
     mismatch always returns `False` (including `neq` and `not_in`).
+    `value` may be omitted or `None` when `op == "is_missing"`.
     """
     if op == "is_missing":
         return fact_val is None
@@ -158,7 +159,11 @@ def eval_condition(
         if not isinstance(op, str):
             return False
         fact_val = resolve_fact(session, event, node["fact"], cache=cache)
-        return eval_operator(op, fact_val, node.get("value"))
+        if op == "is_missing":
+            return eval_operator(op, fact_val, node.get("value"))
+        if "value" not in node:
+            return False
+        return eval_operator(op, fact_val, node["value"])
 
     return False
 

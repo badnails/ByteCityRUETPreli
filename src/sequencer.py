@@ -146,6 +146,10 @@ async def sequence_event(
         session.in_flight_payload = None
         session.gap_target_seq = None
         session.gap_deadline = None
+        if event.get("type") == "SESSION_END" and status == 200:
+            session.mark_ended()
+        else:
+            session.touch()
         session.condition.notify_all()
 
     return status, body
