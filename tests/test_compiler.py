@@ -71,6 +71,8 @@ def _clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_rule_cache()
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_MODELS", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
 
 
 @pytest.fixture()
@@ -755,3 +757,207 @@ def test_night_0_end_to_end_with_mocked_gemini_client(
                 assert isinstance(actual["explanation"], str) and actual["explanation"]
                 continue
             assert actual[key] == exp_val, f"seq={delivery['event']['seq']} field={key}"
+
+
+# ---------------------------------------------------------------------------
+# 6. OpenAI Primary + Gemini Fallback
+# ---------------------------------------------------------------------------
+
+
+class FakeOpenAICompletions:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def create(
+        self,
+        *,
+        model: str,
+        temperature: float,
+        response_format: dict[str, Any],
+        messages: list[dict[str, str]],
+    ) -> Any:
+        self.calls.append(
+            {
+                "model": model,
+                "temperature": temperature,
+                "response_format": response_format,
+                "messages": messages,
+            }
+        )
+        res = self._handler(
+            model=model,
+            temperature=temperature,
+            response_format=response_format,
+            messages=messages,
+        )
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
+
+
+class FakeAsyncOpenAIClient:
+    def __init__(self, handler: Any) -> None:
+        self.completions = FakeOpenAICompletions(handler)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
+def test_openai_primary_compiles_without_calling_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    def openai_handler(
+        model: str,
+        temperature: float,
+        response_format: dict[str, Any],
+        messages: list[dict[str, str]],
+    ) -> Any:
+        assert model == "gpt-4o-mini"
+        assert temperature == 0
+        assert response_format == {"type": "json_object"}
+        user_msg = messages[-1]["content"]
+        batch = json.loads(user_msg.split("\n\n", 1)[1])
+        payload = {
+            "rules": [
+                {
+                    "id": item["id"],
+                    "when": {"fact": "event.amount", "op": "gte", "value": 50000},
+                    "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+                    "stop": True,
+                }
+                for item in batch
+            ]
+        }
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+    fake_openai = FakeAsyncOpenAIClient(openai_handler)
+    monkeypatch.setattr(compiler, "_create_openai_client", lambda api_key: fake_openai)
+
+    def trap_gemini(model: str, contents: str, config: Any) -> Any:
+        raise AssertionError("Gemini must NOT be called when OpenAI primary succeeds")
+
+    fake_gemini = FakeGenAIClient(trap_gemini)
+
+    rs = {
+        "version": "R-OAI",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-OAI-1",
+                "priority": 10,
+                "enabled": True,
+                "text": "If the amount is 50000 Taka or more, decline it as an account takeover, freeze the account, and don't check any further rules.",
+            }
+        ],
+    }
+
+    compiled = asyncio.run(compile_ruleset(rs, client=fake_gemini))
+    assert len(fake_openai.completions.calls) == 1
+    assert len(fake_gemini.models.calls) == 0
+    assert compiled["rules"][0]["id"] == "R-OAI-1"
+    assert compiled["rules"][0]["when"] == {"fact": "event.amount", "op": "gte", "value": 50000}
+    assert compiled["rules"][0]["then"]["freeze"] is True
+
+
+def test_openai_error_and_timeout_fall_back_to_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    mode = "error"
+
+    async def flaky_openai(
+        model: str,
+        temperature: float,
+        response_format: dict[str, Any],
+        messages: list[dict[str, str]],
+    ) -> Any:
+        if mode == "error":
+            raise RuntimeError("OpenAI 503 overloaded")
+        if mode == "timeout":
+            await asyncio.sleep(5.0)
+        # mode == "bad_ast"
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "rules": [
+                                    {
+                                        "id": "R-BAD-AST",
+                                        "when": {"fact": "event.amount", "op": "invalid_op", "value": 1},
+                                        "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                                        "stop": False,
+                                    }
+                                ]
+                            }
+                        )
+                    )
+                )
+            ]
+        )
+
+    fake_openai = FakeAsyncOpenAIClient(flaky_openai)
+    monkeypatch.setattr(compiler, "_create_openai_client", lambda api_key: fake_openai)
+
+    def gemini_fallback(model: str, contents: str, config: Any) -> Any:
+        batch = json.loads(contents[contents.index("[") :])
+        return SimpleNamespace(
+            text=json.dumps(
+                [
+                    {
+                        "id": item["id"],
+                        "when": {"fact": "event.amount", "op": "gt", "value": 1000},
+                        "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                        "stop": False,
+                    }
+                    for item in batch
+                ]
+            )
+        )
+
+    fake_gemini = FakeGenAIClient(gemini_fallback)
+
+    # (a) OpenAI exception falls back to Gemini
+    rs_err = {
+        "version": "R-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-ERR", "priority": 10, "enabled": True, "text": "Fallback on error"}],
+    }
+    compiled_err = asyncio.run(compile_ruleset(rs_err, client=fake_gemini))
+    assert compiled_err["rules"][0]["id"] == "R-ERR"
+    assert compiled_err["rules"][0]["then"]["decision"] == "HOLD"
+    assert len(fake_openai.completions.calls) == 1
+    assert len(fake_gemini.models.calls) == 1
+
+    # (b) OpenAI AST sanitization failure falls back to Gemini
+    mode = "bad_ast"
+    rs_ast = {
+        "version": "R-2",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-BAD-AST", "priority": 10, "enabled": True, "text": "Fallback on bad AST"}],
+    }
+    compiled_ast = asyncio.run(compile_ruleset(rs_ast, client=fake_gemini))
+    assert compiled_ast["rules"][0]["id"] == "R-BAD-AST"
+    assert len(fake_openai.completions.calls) == 2
+    assert len(fake_gemini.models.calls) == 2
+
+    # (c) OpenAI timeout falls back to Gemini within remaining deadline
+    mode = "timeout"
+    monkeypatch.setattr(compiler, "DEFAULT_OPENAI_TIMEOUT_SECONDS", 0.05)
+    rs_to = {
+        "version": "R-3",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-TO", "priority": 10, "enabled": True, "text": "Fallback on timeout"}],
+    }
+    compiled_to = asyncio.run(compile_ruleset(rs_to, timeout_seconds=1.0, client=fake_gemini))
+    assert compiled_to["rules"][0]["id"] == "R-TO"
+    assert len(fake_openai.completions.calls) == 3
+    assert len(fake_gemini.models.calls) == 3

@@ -16,10 +16,13 @@ from typing import Any
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.1-flash-lite"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_TIMEOUT_SECONDS = 4.5
 DEFAULT_TIMEOUT_SECONDS = 6.5
 MAX_RULES_PER_CHUNK = 4
 
@@ -68,6 +71,11 @@ _CLIENT_CACHE: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, An
     weakref.WeakKeyDictionary()
 )
 
+# Per-event-loop AsyncOpenAI client cache keyed by api_key for connection reuse without cross-loop leaks
+_OPENAI_CLIENT_CACHE: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+
 _SYSTEM_INSTRUCTION_CACHE: str | None = None
 
 
@@ -102,6 +110,11 @@ def get_configured_models() -> list[str]:
     if not models:
         models = [m.strip() for m in DEFAULT_GEMINI_MODELS.split(",") if m.strip()]
     return models
+
+
+def get_configured_openai_model() -> str:
+    """Read the primary OpenAI model name from `OPENAI_MODEL` (default `gpt-4o-mini`)."""
+    return os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
 
 
 def build_system_instruction() -> str:
@@ -202,6 +215,25 @@ def _get_client(api_key: str) -> Any:
     client = loop_clients.get(api_key)
     if client is None:
         client = _create_client(api_key)
+        loop_clients[api_key] = client
+    return client
+
+
+def _create_openai_client(api_key: str) -> Any:
+    """Create an `openai.AsyncOpenAI` instance (isolated for test monkeypatching)."""
+    return AsyncOpenAI(api_key=api_key, max_retries=0)
+
+
+def _get_openai_client(api_key: str) -> Any:
+    """Return a cached AsyncOpenAI client for the current running event loop and API key."""
+    loop = asyncio.get_running_loop()
+    loop_clients = _OPENAI_CLIENT_CACHE.get(loop)
+    if loop_clients is None:
+        loop_clients = {}
+        _OPENAI_CLIENT_CACHE[loop] = loop_clients
+    client = loop_clients.get(api_key)
+    if client is None:
+        client = _create_openai_client(api_key)
         loop_clients[api_key] = client
     return client
 
@@ -457,6 +489,86 @@ async def _call_gemini_with_fallback(
     ) from last_error
 
 
+async def _call_openai(
+    batch_items: list[dict[str, str]],
+    *,
+    api_key: str,
+    timeout_seconds: float,
+) -> list[dict[str, Any]]:
+    """Compile a single chunk via OpenAI JSON mode (`{"rules": [...]}`)."""
+    active_client = _get_openai_client(api_key)
+    model_name = get_configured_openai_model()
+    system_instruction = build_system_instruction()
+
+    user_prompt = (
+        "Compile each English rule below into the exact Night Watch JSON AST format.\n"
+        'Return ONLY a compact minified JSON object of the form {"rules":[...]} '
+        'wrapping the JSON array of compiled rule objects under the top-level "rules" key, '
+        "in the exact same order and preserving each rule's exact `id`.\n\n"
+        + json.dumps(batch_items, ensure_ascii=False, separators=(",", ":"))
+    )
+
+    try:
+        response = await asyncio.wait_for(
+            active_client.chat.completions.create(
+                model=model_name,
+                temperature=0,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": user_prompt},
+                ],
+            ),
+            timeout=timeout_seconds,
+        )
+    except TimeoutError as exc:
+        raise CompilationError(
+            f"OpenAI rule compilation timed out after {timeout_seconds:.1f}s on model {model_name}"
+        ) from exc
+    except Exception as exc:
+        raise CompilationError(f"OpenAI API error on model {model_name}: {exc}") from exc
+
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        raise CompilationError("OpenAI compiler returned no choices")
+    message = getattr(choices[0], "message", None)
+    content = getattr(message, "content", None)
+
+    parsed = _parse_response_json(content)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rules"), list):
+        raise CompilationError(
+            "OpenAI compiler response must be a JSON object with a 'rules' array"
+        )
+    return [sanitize_compiled_rule(item) for item in parsed["rules"]]
+
+
+def _index_validated_batch(
+    compiled_batch: list[dict[str, Any]],
+    batch_items: list[dict[str, str]],
+    by_id: dict[str, tuple[str, asyncio.Future[dict[str, Any]]]],
+) -> dict[str, dict[str, Any]]:
+    """Verify compiled batch cardinality and rule IDs match the requested chunk exactly."""
+    if len(compiled_batch) != len(batch_items):
+        raise CompilationError(
+            f"Expected {len(batch_items)} compiled rules, got {len(compiled_batch)}"
+        )
+
+    compiled_by_id: dict[str, dict[str, Any]] = {}
+    for item in compiled_batch:
+        item_id = item["id"]
+        if item_id in compiled_by_id:
+            raise CompilationError(f"Duplicate compiled rule id in response: {item_id!r}")
+        if item_id not in by_id:
+            raise CompilationError(f"Unexpected compiled rule id in response: {item_id!r}")
+        compiled_by_id[item_id] = item
+
+    if set(compiled_by_id.keys()) != set(by_id.keys()):
+        missing = sorted(set(by_id.keys()) - set(compiled_by_id.keys()))
+        raise CompilationError(f"Missing compiled rules for ids: {missing}")
+
+    return compiled_by_id
+
+
 async def _compile_chunk(
     chunk_items: list[tuple[str, str, asyncio.Future[dict[str, Any]]]],
     in_flight: dict[str, asyncio.Future[dict[str, Any]]],
@@ -476,29 +588,37 @@ async def _compile_chunk(
                 f"Rule compilation timed out after {timeout_seconds:.1f}s"
             )
 
-        compiled_batch = await _call_gemini_with_fallback(
-            batch_items,
-            timeout_seconds=remaining,
-            client=client,
-        )
+        compiled_by_id: dict[str, dict[str, Any]] | None = None
+        openai_api_key = os.environ.get("OPENAI_API_KEY", "").strip()
 
-        if len(compiled_batch) != len(batch_items):
-            raise CompilationError(
-                f"Expected {len(batch_items)} compiled rules, got {len(compiled_batch)}"
+        if openai_api_key:
+            openai_timeout = min(DEFAULT_OPENAI_TIMEOUT_SECONDS, remaining)
+            try:
+                openai_batch = await _call_openai(
+                    batch_items,
+                    api_key=openai_api_key,
+                    timeout_seconds=openai_timeout,
+                )
+                compiled_by_id = _index_validated_batch(openai_batch, batch_items, by_id)
+            except Exception as exc:
+                logger.warning(
+                    "OpenAI primary compiler failed (model=%s); falling back to Gemini: %s",
+                    get_configured_openai_model(),
+                    exc,
+                )
+
+        if compiled_by_id is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CompilationError(
+                    f"Rule compilation timed out after {timeout_seconds:.1f}s"
+                )
+            gemini_batch = await _call_gemini_with_fallback(
+                batch_items,
+                timeout_seconds=remaining,
+                client=client,
             )
-
-        compiled_by_id: dict[str, dict[str, Any]] = {}
-        for item in compiled_batch:
-            item_id = item["id"]
-            if item_id in compiled_by_id:
-                raise CompilationError(f"Duplicate compiled rule id in response: {item_id!r}")
-            if item_id not in by_id:
-                raise CompilationError(f"Unexpected compiled rule id in response: {item_id!r}")
-            compiled_by_id[item_id] = item
-
-        if set(compiled_by_id.keys()) != set(by_id.keys()):
-            missing = sorted(set(by_id.keys()) - set(compiled_by_id.keys()))
-            raise CompilationError(f"Missing compiled rules for ids: {missing}")
+            compiled_by_id = _index_validated_batch(gemini_batch, batch_items, by_id)
 
         for batch_id, (text, fut) in by_id.items():
             item = compiled_by_id[batch_id]

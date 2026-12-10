@@ -243,6 +243,8 @@ def _clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_rule_cache()
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_MODELS", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
 
 
 # ---------------------------------------------------------------------------
