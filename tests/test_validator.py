@@ -10,7 +10,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 import pytest
 
-from src.main import SESSION_ACCOUNTS, app, reset_sessions
+from src.main import app, reset_sessions, session_store
 from src.validator import (
     CUSTOMER_AGE_BANDS,
     CUSTOMER_SEGMENTS,
@@ -295,10 +295,10 @@ def test_memo_optional_absent_or_null_on_transfer_and_mfs_cashout(client: TestCl
     assert resp.status_code == 400
     assert resp.json() == {"error": "INVALID_FIELD"}
 
-    # MFS_CASHOUT absent / null / valid / invalid memo
+    # MFS_CASHOUT absent / null / valid / invalid memo (seq=6 was NOT consumed by the 400 above)
     mfs_base = {
         "session_id": "S-1",
-        "seq": 7,
+        "seq": 6,
         "type": "MFS_CASHOUT",
         "ts": TS_BASE,
         "received_at": TS_RECV,
@@ -309,9 +309,9 @@ def test_memo_optional_absent_or_null_on_transfer_and_mfs_cashout(client: TestCl
         "geo": "Dhaka",
     }
     assert client.post("/decide", json=mfs_base).status_code == 200
-    assert client.post("/decide", json={**mfs_base, "seq": 8, "memo": None}).status_code == 200
-    assert client.post("/decide", json={**mfs_base, "seq": 9, "memo": "cash"}).status_code == 200
-    resp_mfs = client.post("/decide", json={**mfs_base, "seq": 10, "memo": True})
+    assert client.post("/decide", json={**mfs_base, "seq": 7, "memo": None}).status_code == 200
+    assert client.post("/decide", json={**mfs_base, "seq": 8, "memo": "cash"}).status_code == 200
+    resp_mfs = client.post("/decide", json={**mfs_base, "seq": 9, "memo": True})
     assert resp_mfs.status_code == 400
     assert resp_mfs.json() == {"error": "INVALID_FIELD"}
 
@@ -451,22 +451,24 @@ def test_invalid_timestamps(client: TestClient, ts_field: str, bad_ts: Any) -> N
 
 def test_exact_enums(client: TestClient) -> None:
     start_default_session(client)
+    seq = 2
 
     # rail
-    for rail in RAILS:
+    for rail in sorted(RAILS):
         cp_acct = "A-102" if rail == "INTERNAL" else "X-999"
-        evt = make_transfer(rail=rail)
+        evt = make_transfer(seq=seq, rail=rail)
         evt["counterparty"]["account_id"] = cp_acct
         assert client.post("/decide", json=evt).status_code == 200
+        seq += 1
     for bad_rail in ("npsb", "SWIFT", "", 123, ["NPSB"]):
-        resp = client.post("/decide", json=make_transfer(rail=bad_rail))
+        resp = client.post("/decide", json=make_transfer(seq=seq, rail=bad_rail))
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
     # entry_mode
     card_base = {
         "session_id": "S-1",
-        "seq": 2,
+        "seq": seq,
         "type": "CARD_TXN",
         "ts": TS_BASE,
         "received_at": TS_RECV,
@@ -477,43 +479,47 @@ def test_exact_enums(client: TestClient) -> None:
         "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"},
         "entry_mode": "ONLINE",
     }
-    for mode in ENTRY_MODES:
-        assert client.post("/decide", json={**card_base, "entry_mode": mode}).status_code == 200
+    for mode in sorted(ENTRY_MODES):
+        assert client.post("/decide", json={**card_base, "seq": seq, "entry_mode": mode}).status_code == 200
+        seq += 1
     for bad_mode in ("ATM", "online", "", True, []):
-        resp = client.post("/decide", json={**card_base, "entry_mode": bad_mode})
+        resp = client.post("/decide", json={**card_base, "seq": seq, "entry_mode": bad_mode})
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
     # verdict
     verdict_base = {
         "session_id": "S-1",
-        "seq": 2,
+        "seq": seq,
         "type": "ANALYST_VERDICT",
         "ts": TS_BASE,
         "received_at": TS_RECV,
         "ref_seq": 1,
         "verdict": "FRAUD",
     }
-    for v in VERDICTS:
-        assert client.post("/decide", json={**verdict_base, "verdict": v}).status_code == 200
+    for v in sorted(VERDICTS):
+        assert client.post("/decide", json={**verdict_base, "seq": seq, "verdict": v}).status_code == 200
+        seq += 1
     for bad_v in ("CLEAN", "fraud", "", 1, {}):
-        resp = client.post("/decide", json={**verdict_base, "verdict": bad_v})
+        resp = client.post("/decide", json={**verdict_base, "seq": seq, "verdict": bad_v})
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
     # customer.segment
-    for seg in CUSTOMER_SEGMENTS:
-        assert client.post("/decide", json=make_transfer(customer=make_customer(segment=seg))).status_code == 200
+    for seg in sorted(CUSTOMER_SEGMENTS):
+        assert client.post("/decide", json=make_transfer(seq=seq, customer=make_customer(segment=seg))).status_code == 200
+        seq += 1
     for bad_seg in ("VIP", "salaried", "", 1, []):
-        resp = client.post("/decide", json=make_transfer(customer=make_customer(segment=bad_seg)))
+        resp = client.post("/decide", json=make_transfer(seq=seq, customer=make_customer(segment=bad_seg)))
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
     # customer.age_band
-    for band in CUSTOMER_AGE_BANDS:
-        assert client.post("/decide", json=make_transfer(customer=make_customer(age_band=band))).status_code == 200
+    for band in sorted(CUSTOMER_AGE_BANDS):
+        assert client.post("/decide", json=make_transfer(seq=seq, customer=make_customer(age_band=band))).status_code == 200
+        seq += 1
     for bad_band in ("60-70", "18-24", "60", 25, []):
-        resp = client.post("/decide", json=make_transfer(customer=make_customer(age_band=bad_band)))
+        resp = client.post("/decide", json=make_transfer(seq=seq, customer=make_customer(age_band=bad_band)))
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
@@ -531,11 +537,11 @@ def test_login_success_strict_bool(client: TestClient) -> None:
         "geo": "Dhaka",
         "success": True,
     }
-    assert client.post("/decide", json={**login_base, "success": True}).status_code == 200
-    assert client.post("/decide", json={**login_base, "success": False}).status_code == 200
+    assert client.post("/decide", json={**login_base, "seq": 2, "success": True}).status_code == 200
+    assert client.post("/decide", json={**login_base, "seq": 3, "success": False}).status_code == 200
 
     for bad_success in (1, 0, "true", "false", []):
-        resp = client.post("/decide", json={**login_base, "success": bad_success})
+        resp = client.post("/decide", json={**login_base, "seq": 4, "success": bad_success})
         assert resp.status_code == 400
         assert resp.json() == {"error": "INVALID_FIELD"}
 
@@ -563,7 +569,7 @@ def test_unknown_session_and_no_mutation_on_400(client: TestClient) -> None:
     resp_bad = client.post("/decide", json=bad_start)
     assert resp_bad.status_code == 400
     assert resp_bad.json() == {"error": "INVALID_FIELD"}
-    assert "S-BAD" not in SESSION_ACCOUNTS
+    assert "S-BAD" not in session_store
 
     # Follow-up event for S-BAD must still fail with UNKNOWN_SESSION
     follow_up = {
@@ -675,12 +681,12 @@ def test_unknown_account_on_all_money_events_and_internal_counterparty(client: T
     assert resp.json() == {"error": "UNKNOWN_ACCOUNT"}
 
     # INTERNAL transfer with known counterparty.account_id -> 200
-    internal_ok = make_transfer(session_id="S-1", rail="INTERNAL")
+    internal_ok = make_transfer(session_id="S-1", seq=2, rail="INTERNAL")
     internal_ok["counterparty"]["account_id"] = "A-102"
     assert client.post("/decide", json=internal_ok).status_code == 200
 
     # Non-INTERNAL transfer with external X- account -> 200
-    ext_ok = make_transfer(session_id="S-1", rail="NPSB")
+    ext_ok = make_transfer(session_id="S-1", seq=3, rail="NPSB")
     ext_ok["counterparty"]["account_id"] = "X-EXTERNAL-999"
     assert client.post("/decide", json=ext_ok).status_code == 200
 
